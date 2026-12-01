@@ -144,6 +144,29 @@ function sortModels(models, mode, matrix = {}) {
 }
 
 // src/model-selection.ts
+function hiddenKeyOf(ref) {
+  return `${ref.providerID ?? ""}/${ref.modelID ?? ""}`.toLowerCase();
+}
+function isHiddenModel(model, hiddenKeys) {
+  return hiddenKeys.has(hiddenKeyOf({ providerID: model.providerID, modelID: model.id || model.modelID }));
+}
+function mergeHiddenModels(models, hiddenRefs) {
+  const known = new Set(models.map((m) => hiddenKeyOf({ providerID: m.providerID, modelID: m.id || m.modelID })));
+  const merged = [...models];
+  for (const ref of hiddenRefs) {
+    const key = hiddenKeyOf(ref);
+    if (known.has(key))
+      continue;
+    known.add(key);
+    merged.push({
+      providerID: ref.providerID,
+      id: ref.modelID,
+      modelID: ref.modelID,
+      name: ref.name
+    });
+  }
+  return merged;
+}
 function resolveActiveSessionID(route) {
   if (!route || route.type !== "session")
     return;
@@ -200,11 +223,84 @@ function stdSchema(validator) {
     }
   };
 }
+var hiddenStateSchema = stdSchema((value) => {
+  if (!value || typeof value !== "object")
+    return "Expected an object with hidden models";
+  const hidden = value.hidden;
+  if (!Array.isArray(hidden))
+    return "Expected hidden to be an array";
+  for (const ref of hidden) {
+    if (!ref || typeof ref !== "object")
+      return "Invalid hidden model reference";
+    if (typeof ref.providerID !== "string" || typeof ref.modelID !== "string") {
+      return "Invalid hidden model reference";
+    }
+  }
+  return null;
+});
+var catalogStateSchema = stdSchema((value) => {
+  if (!value || typeof value !== "object")
+    return "Expected an object with catalog models";
+  const models = value.models;
+  if (!Array.isArray(models))
+    return "Expected models to be an array";
+  for (const ref of models) {
+    if (!ref || typeof ref !== "object")
+      return "Invalid catalog model reference";
+    if (typeof ref.providerID !== "string" || typeof ref.modelID !== "string") {
+      return "Invalid catalog model reference";
+    }
+  }
+  return null;
+});
+var hideRefSchema = {
+  type: "object",
+  properties: {
+    providerID: { type: "string" },
+    modelID: { type: "string" },
+    name: { type: "string" }
+  },
+  required: ["providerID", "modelID", "name"],
+  additionalProperties: false
+};
+var hideStateJsonSchema = {
+  type: "object",
+  properties: {
+    models: { type: "array", items: hideRefSchema },
+    hidden: { type: "array", items: hideRefSchema }
+  },
+  required: ["models", "hidden"],
+  additionalProperties: false
+};
+var HideModelBridge = {
+  id: "hide-model",
+  events: {
+    changed: { schema: hideStateJsonSchema }
+  },
+  methods: {
+    list: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: hideStateJsonSchema
+    },
+    set: {
+      input: {
+        type: "object",
+        properties: { hidden: { type: "array", items: hideRefSchema } },
+        required: ["hidden"],
+        additionalProperties: false
+      },
+      output: hideStateJsonSchema
+    }
+  }
+};
 var ModelPricingRpc = {
   id: "model-pricing",
   events: {
     updated: {
       schema: stdSchema()
+    },
+    hiddenChanged: {
+      schema: hiddenStateSchema
     }
   },
   methods: {
@@ -215,9 +311,58 @@ var ModelPricingRpc = {
     forceRefresh: {
       input: stdSchema(),
       output: stdSchema()
+    },
+    listHidden: {
+      input: stdSchema(),
+      output: hiddenStateSchema
+    },
+    listCatalog: {
+      input: stdSchema(),
+      output: catalogStateSchema
+    },
+    setHidden: {
+      input: hiddenStateSchema,
+      output: hiddenStateSchema
     }
   }
 };
+function parseHiddenRefs(value) {
+  const source = Array.isArray(value) ? value : value && typeof value === "object" && Array.isArray(value.hidden) ? value.hidden : [];
+  const refs = [];
+  for (const candidate of source) {
+    if (!candidate || typeof candidate !== "object")
+      continue;
+    const ref = candidate;
+    if (typeof ref.providerID !== "string" || typeof ref.modelID !== "string")
+      continue;
+    refs.push({
+      providerID: ref.providerID,
+      modelID: ref.modelID,
+      name: typeof ref.name === "string" ? ref.name : ref.modelID
+    });
+  }
+  return refs;
+}
+function parseCatalogModels(value) {
+  const source = Array.isArray(value) ? value : value && typeof value === "object" && Array.isArray(value.models) ? value.models : [];
+  const refs = [];
+  for (const candidate of source) {
+    if (!candidate || typeof candidate !== "object")
+      continue;
+    const ref = candidate;
+    if (typeof ref.providerID !== "string" || typeof ref.modelID !== "string")
+      continue;
+    refs.push({
+      providerID: ref.providerID,
+      modelID: ref.modelID,
+      name: typeof ref.name === "string" ? ref.name : ref.modelID,
+      enabled: ref.enabled !== false,
+      hidden: ref.hidden === true,
+      type: typeof ref.type === "string" ? ref.type : undefined
+    });
+  }
+  return refs;
+}
 
 // src/tui.tsx
 function formatProviderTitle(provider) {
@@ -242,6 +387,7 @@ var tui_default = Plugin.define({
   id: "model-pricing-tui",
   setup(context) {
     const pricingRpc = context.client.rpc(ModelPricingRpc);
+    const hideRpc = context.client.rpc(HideModelBridge);
     const [favoritesStore, updateFavorites] = context.storage.store("favorites", {
       initial: {
         ids: []
@@ -302,7 +448,6 @@ var tui_default = Plugin.define({
     }));
     async function openPricingModelDialog() {
       const localModels = context.data.location.model.list() ?? [];
-      const location = context.location ?? context.data.location.default();
       const sessionID = resolveActiveSessionID(context.ui.router.current());
       const terminalRows = (() => {
         try {
@@ -322,7 +467,22 @@ var tui_default = Plugin.define({
           size: "xlarge",
           centered: true
         });
-        const [modelsList, setModelsList] = createSignal(localModels);
+        const [catalogModels, setCatalogModels] = createSignal(localModels);
+        const [hiddenRefs, setHiddenRefs] = createSignal([]);
+        const [hideHiddenRefs, setHideHiddenRefs] = createSignal(null);
+        const modelsList = createMemo(() => mergeHiddenModels(catalogModels(), hiddenRefs()));
+        const hiddenKeys = createMemo(() => {
+          const keys = new Set(hiddenRefs().map(hiddenKeyOf));
+          for (const model of catalogModels()) {
+            if (model.hidden) {
+              keys.add(hiddenKeyOf({
+                providerID: model.providerID,
+                modelID: model.id || model.modelID
+              }));
+            }
+          }
+          return keys;
+        });
         const [selectedIndex, setSelectedIndex] = createSignal(0);
         const [searchQuery, setSearchQuery] = createSignal("");
         const [prices, setPrices] = createSignal({});
@@ -335,17 +495,36 @@ var tui_default = Plugin.define({
         let followsActiveModel = true;
         onMount(() => {
           inputRef?.focus();
-          pricingRpc.getPrices().then((p) => {
+          pricingRpc.getPrices({}).then((p) => {
             if (p)
               setPrices(p);
           }).catch(() => {});
-          context.client.model.list({
-            location
-          }).then((res) => {
-            if (res?.data && res.data.length > 0) {
-              setModelsList(res.data);
-            }
+          pricingRpc.listCatalog().then((state) => {
+            const rows = parseCatalogModels(state);
+            if (rows.length === 0)
+              return;
+            setCatalogModels(rows.map((ref) => ({
+              providerID: ref.providerID,
+              id: ref.modelID,
+              modelID: ref.modelID,
+              name: ref.name,
+              enabled: ref.enabled,
+              hidden: ref.hidden
+            })));
           }).catch(() => {});
+          Promise.allSettled([hideRpc.list({}), pricingRpc.listHidden({})]).then(([hideResult, ownResult]) => {
+            const hideRefs = hideResult.status === "fulfilled" ? parseHiddenRefs(hideResult.value) : null;
+            const ownRefs = ownResult.status === "fulfilled" ? parseHiddenRefs(ownResult.value) : [];
+            setHideHiddenRefs(hideRefs);
+            if (hideRefs === null) {
+              setHiddenRefs(ownRefs);
+              return;
+            }
+            const merged = new Map;
+            for (const ref of [...hideRefs, ...ownRefs])
+              merged.set(hiddenKeyOf(ref), ref);
+            setHiddenRefs([...merged.values()]);
+          });
         });
         const theme = () => {
           try {
@@ -489,6 +668,7 @@ var tui_default = Plugin.define({
           }
           return lookupModelPrice(m, prices());
         });
+        const priceText = (value) => currentPrice().source ? `${formatUSD(value)} / 1M` : "N/A";
         const selectedVisualIdx = createMemo(() => {
           const list = visualData().entries;
           const sIdx = selectedIndex();
@@ -563,6 +743,10 @@ var tui_default = Plugin.define({
           const m = currentModel();
           if (!m)
             return;
+          if (isHiddenModel(m, hiddenKeys())) {
+            handleSelectionError("Hidden model: press Ctrl+H to show it in /models before selecting.", "Model hidden");
+            return;
+          }
           setSelectionError(null);
           let target;
           try {
@@ -612,6 +796,57 @@ var tui_default = Plugin.define({
             }
           });
         };
+        const toggleHidden = async () => {
+          const m = currentModel();
+          if (!m)
+            return;
+          const ref = {
+            providerID: m.providerID || "",
+            modelID: m.id || m.modelID || "",
+            name: m.name || m.id || m.modelID || ""
+          };
+          if (!ref.providerID || !ref.modelID) {
+            context.ui.toast.show({
+              title: "Hide model",
+              message: "The selected model has no provider or model ID.",
+              variant: "error"
+            });
+            return;
+          }
+          const key = hiddenKeyOf(ref);
+          const wasHidden = hiddenKeys().has(key);
+          const previous = hiddenRefs();
+          const previousHide = hideHiddenRefs();
+          const base = previousHide ?? previous;
+          const next = wasHidden ? base.filter((item) => hiddenKeyOf(item) !== key) : [...base, ref];
+          setHiddenRefs(next);
+          if (previousHide !== null)
+            setHideHiddenRefs(next);
+          try {
+            if (previousHide !== null)
+              await hideRpc.set({
+                hidden: next
+              });
+            else
+              await pricingRpc.setHidden({
+                hidden: next
+              });
+            context.ui.toast.show({
+              title: "Hidden models",
+              message: `${wasHidden ? "Showing" : "Hiding"} ${ref.name} in /models`,
+              variant: "success"
+            });
+          } catch (error) {
+            setHiddenRefs(previous);
+            if (previousHide !== null)
+              setHideHiddenRefs(previousHide);
+            context.ui.toast.show({
+              title: "Hide model",
+              message: `Failed to save hidden models: ${errorMessage(error)}`,
+              variant: "error"
+            });
+          }
+        };
         const toggleSortMode = () => {
           const model = currentModel();
           const next = sortMode() === "name" ? "input" : "name";
@@ -625,8 +860,8 @@ var tui_default = Plugin.define({
             return;
           setIsRefreshing(true);
           try {
-            const res = await pricingRpc.forceRefresh();
-            const fresh = await pricingRpc.getPrices();
+            const res = await pricingRpc.forceRefresh({});
+            const fresh = await pricingRpc.getPrices({});
             setPrices(fresh);
             context.ui.toast.show({
               title: "Prices Synchronized",
@@ -705,6 +940,11 @@ var tui_default = Plugin.define({
             title: "Toggle Sort (Name / Input Price)",
             group: "Action",
             run: toggleSortMode
+          }, {
+            bind: "ctrl+h",
+            title: "Toggle Hidden in /models",
+            group: "Action",
+            run: toggleHidden
           }, {
             bind: "ctrl+r",
             title: "Force Refresh",
@@ -884,9 +1124,9 @@ var tui_default = Plugin.define({
                   }
                   const isSelected = () => entry.modelIndex === selectedIndex();
                   return (() => {
-                    var _el$50 = _$createElement("box"), _el$51 = _$createElement("box"), _el$52 = _$createElement("text"), _el$56 = _$createElement("text"), _el$57 = _$createElement("text");
+                    var _el$50 = _$createElement("box"), _el$51 = _$createElement("box"), _el$52 = _$createElement("text"), _el$53 = _$createElement("text"), _el$57 = _$createElement("text"), _el$58 = _$createElement("text");
                     _$insertNode(_el$50, _el$51);
-                    _$insertNode(_el$50, _el$57);
+                    _$insertNode(_el$50, _el$58);
                     _$setProp(_el$50, "paddingLeft", 1);
                     _$setProp(_el$50, "paddingRight", 1);
                     _$setProp(_el$50, "flexDirection", "row");
@@ -895,34 +1135,38 @@ var tui_default = Plugin.define({
                     _$setProp(_el$50, "onMouseDown", () => handleItemClick(entry.modelIndex));
                     _$setProp(_el$50, "onMouseUp", () => handleItemClick(entry.modelIndex));
                     _$insertNode(_el$51, _el$52);
-                    _$insertNode(_el$51, _el$56);
+                    _$insertNode(_el$51, _el$53);
+                    _$insertNode(_el$51, _el$57);
                     _$setProp(_el$51, "flexDirection", "row");
                     _$setProp(_el$52, "wrap", "never");
                     _$insert(_el$52, () => isSelected() ? "\u25B6 " : "  ");
+                    _$setProp(_el$53, "fg", "yellow");
+                    _$setProp(_el$53, "wrap", "never");
+                    _$insert(_el$53, () => isHiddenModel(entry.model, hiddenKeys()) ? "[X] " : "    ");
                     _$insert(_el$51, _$createComponent(Show, {
                       get when() {
                         return entry.isFav;
                       },
                       get children() {
-                        var _el$53 = _$createElement("text"), _el$54 = _$createTextNode(`\u2605 `);
-                        _$insertNode(_el$53, _el$54);
-                        _$setProp(_el$53, "fg", "yellow");
-                        _$setProp(_el$53, "bold", true);
-                        _$setProp(_el$53, "wrap", "never");
-                        return _el$53;
+                        var _el$54 = _$createElement("text"), _el$55 = _$createTextNode(`\u2605 `);
+                        _$insertNode(_el$54, _el$55);
+                        _$setProp(_el$54, "fg", "yellow");
+                        _$setProp(_el$54, "bold", true);
+                        _$setProp(_el$54, "wrap", "never");
+                        return _el$54;
                       }
-                    }), _el$56);
-                    _$setProp(_el$56, "wrap", "never");
-                    _$insert(_el$56, () => entry.model.name || entry.model.id);
+                    }), _el$57);
                     _$setProp(_el$57, "wrap", "never");
-                    _$insert(_el$57, () => entry.model.providerID || "");
+                    _$insert(_el$57, () => entry.model.name || entry.model.id);
+                    _$setProp(_el$58, "wrap", "never");
+                    _$insert(_el$58, () => entry.model.providerID || "");
                     _$effect((_p$) => {
                       var _v$9 = isSelected(), _v$0 = isSelected() ? theme().text?.selected || "cyan" : theme().text?.base || "white", _v$1 = isSelected(), _v$10 = isSelected() ? theme().text?.selected || "cyan" : theme().text?.base || "white", _v$11 = theme().text?.muted || "gray";
                       _v$9 !== _p$.e && (_p$.e = _$setProp(_el$52, "bold", _v$9, _p$.e));
                       _v$0 !== _p$.t && (_p$.t = _$setProp(_el$52, "fg", _v$0, _p$.t));
-                      _v$1 !== _p$.a && (_p$.a = _$setProp(_el$56, "bold", _v$1, _p$.a));
-                      _v$10 !== _p$.o && (_p$.o = _$setProp(_el$56, "fg", _v$10, _p$.o));
-                      _v$11 !== _p$.i && (_p$.i = _$setProp(_el$57, "fg", _v$11, _p$.i));
+                      _v$1 !== _p$.a && (_p$.a = _$setProp(_el$57, "bold", _v$1, _p$.a));
+                      _v$10 !== _p$.o && (_p$.o = _$setProp(_el$57, "fg", _v$10, _p$.o));
+                      _v$11 !== _p$.i && (_p$.i = _$setProp(_el$58, "fg", _v$11, _p$.i));
                       return _p$;
                     }, {
                       e: undefined,
@@ -946,125 +1190,125 @@ var tui_default = Plugin.define({
             },
             get fallback() {
               return (() => {
-                var _el$58 = _$createElement("box"), _el$59 = _$createElement("text");
-                _$insertNode(_el$58, _el$59);
-                _$setProp(_el$58, "paddingY", 2);
-                _$insertNode(_el$59, _$createTextNode(`No model selected`));
-                _$effect((_$p) => _$setProp(_el$59, "fg", theme().text?.muted || "gray", _$p));
-                return _el$58;
+                var _el$59 = _$createElement("box"), _el$60 = _$createElement("text");
+                _$insertNode(_el$59, _el$60);
+                _$setProp(_el$59, "paddingY", 2);
+                _$insertNode(_el$60, _$createTextNode(`No model selected`));
+                _$effect((_$p) => _$setProp(_el$60, "fg", theme().text?.muted || "gray", _$p));
+                return _el$59;
               })();
             },
             children: (m) => {
               const p = currentPrice;
               const fav = () => isFavorite(m().id);
               return (() => {
-                var _el$61 = _$createElement("box"), _el$62 = _$createElement("box"), _el$63 = _$createElement("box"), _el$64 = _$createElement("text"), _el$65 = _$createElement("box"), _el$66 = _$createElement("text"), _el$67 = _$createElement("text"), _el$68 = _$createTextNode(` \u2022 `), _el$69 = _$createElement("box"), _el$70 = _$createElement("box"), _el$71 = _$createElement("text"), _el$73 = _$createElement("text"), _el$74 = _$createTextNode(` / 1M`), _el$75 = _$createElement("box"), _el$76 = _$createElement("text"), _el$78 = _$createElement("text"), _el$79 = _$createTextNode(` / 1M`), _el$80 = _$createElement("box"), _el$81 = _$createElement("text"), _el$83 = _$createElement("text"), _el$84 = _$createTextNode(` / 1M`), _el$85 = _$createElement("box"), _el$86 = _$createElement("text"), _el$88 = _$createElement("text"), _el$89 = _$createTextNode(` / 1M`), _el$90 = _$createElement("box"), _el$91 = _$createElement("text"), _el$92 = _$createTextNode(`Context: `), _el$94 = _$createTextNode(` tokens`), _el$95 = _$createElement("text"), _el$96 = _$createTextNode(`Max Output: `), _el$98 = _$createTextNode(` tokens`), _el$99 = _$createElement("text"), _el$100 = _$createTextNode(`Source: `);
-                _$insertNode(_el$61, _el$62);
-                _$insertNode(_el$61, _el$69);
-                _$insertNode(_el$61, _el$90);
-                _$setProp(_el$61, "flexDirection", "column");
-                _$setProp(_el$61, "gap", 1);
+                var _el$62 = _$createElement("box"), _el$63 = _$createElement("box"), _el$64 = _$createElement("box"), _el$65 = _$createElement("text"), _el$66 = _$createElement("box"), _el$67 = _$createElement("text"), _el$68 = _$createElement("text"), _el$69 = _$createTextNode(` \u2022 `), _el$70 = _$createElement("text"), _el$71 = _$createElement("box"), _el$72 = _$createElement("box"), _el$73 = _$createElement("text"), _el$75 = _$createElement("text"), _el$76 = _$createElement("box"), _el$77 = _$createElement("text"), _el$79 = _$createElement("text"), _el$80 = _$createElement("box"), _el$81 = _$createElement("text"), _el$83 = _$createElement("text"), _el$84 = _$createElement("box"), _el$85 = _$createElement("text"), _el$87 = _$createElement("text"), _el$88 = _$createElement("box"), _el$89 = _$createElement("text"), _el$90 = _$createTextNode(`Context: `), _el$92 = _$createTextNode(` tokens`), _el$93 = _$createElement("text"), _el$94 = _$createTextNode(`Max Output: `), _el$96 = _$createTextNode(` tokens`), _el$97 = _$createElement("text"), _el$98 = _$createTextNode(`Source: `);
                 _$insertNode(_el$62, _el$63);
-                _$insertNode(_el$62, _el$67);
+                _$insertNode(_el$62, _el$71);
+                _$insertNode(_el$62, _el$88);
                 _$setProp(_el$62, "flexDirection", "column");
+                _$setProp(_el$62, "gap", 1);
                 _$insertNode(_el$63, _el$64);
-                _$insertNode(_el$63, _el$65);
-                _$setProp(_el$63, "flexDirection", "row");
-                _$setProp(_el$63, "justifyContent", "space-between");
-                _$setProp(_el$64, "bold", true);
-                _$setProp(_el$64, "wrap", "never");
-                _$insert(_el$64, () => fav() ? "\u2605 " : "", null);
-                _$insert(_el$64, () => m().name || m().id, null);
-                _$insertNode(_el$65, _el$66);
-                _$setProp(_el$65, "onMouseDown", toggleFavorite);
-                _$setProp(_el$65, "onMouseUp", toggleFavorite);
-                _$setProp(_el$65, "paddingLeft", 1);
-                _$setProp(_el$66, "bold", true);
-                _$setProp(_el$66, "wrap", "never");
-                _$insert(_el$66, () => fav() ? "\u2605 [Favorited]" : "\u2606 [Favorite]");
-                _$insertNode(_el$67, _el$68);
+                _$insertNode(_el$63, _el$68);
+                _$insertNode(_el$63, _el$70);
+                _$setProp(_el$63, "flexDirection", "column");
+                _$insertNode(_el$64, _el$65);
+                _$insertNode(_el$64, _el$66);
+                _$setProp(_el$64, "flexDirection", "row");
+                _$setProp(_el$64, "justifyContent", "space-between");
+                _$setProp(_el$65, "bold", true);
+                _$setProp(_el$65, "wrap", "never");
+                _$insert(_el$65, () => fav() ? "\u2605 " : "", null);
+                _$insert(_el$65, () => m().name || m().id, null);
+                _$insertNode(_el$66, _el$67);
+                _$setProp(_el$66, "onMouseDown", toggleFavorite);
+                _$setProp(_el$66, "onMouseUp", toggleFavorite);
+                _$setProp(_el$66, "paddingLeft", 1);
+                _$setProp(_el$67, "bold", true);
                 _$setProp(_el$67, "wrap", "never");
-                _$insert(_el$67, () => m().providerID, _el$68);
-                _$insert(_el$67, () => m().id, null);
-                _$insertNode(_el$69, _el$70);
-                _$insertNode(_el$69, _el$75);
-                _$insertNode(_el$69, _el$80);
-                _$insertNode(_el$69, _el$85);
-                _$setProp(_el$69, "paddingX", 1);
-                _$setProp(_el$69, "paddingY", 1);
-                _$setProp(_el$69, "border", true);
-                _$setProp(_el$69, "flexDirection", "column");
-                _$insertNode(_el$70, _el$71);
-                _$insertNode(_el$70, _el$73);
-                _$setProp(_el$70, "flexDirection", "row");
-                _$setProp(_el$70, "justifyContent", "space-between");
-                _$insertNode(_el$71, _$createTextNode(`Input:`));
-                _$setProp(_el$71, "wrap", "never");
-                _$insertNode(_el$73, _el$74);
-                _$setProp(_el$73, "bold", true);
+                _$insert(_el$67, () => fav() ? "\u2605 [Favorited]" : "\u2606 [Favorite]");
+                _$insertNode(_el$68, _el$69);
+                _$setProp(_el$68, "wrap", "never");
+                _$insert(_el$68, () => m().providerID, _el$69);
+                _$insert(_el$68, () => m().id, null);
+                _$setProp(_el$70, "wrap", "never");
+                _$insert(_el$70, () => isHiddenModel(m(), hiddenKeys()) ? "Hidden from /models \xB7 Ctrl+H to show" : "Visible in /models \xB7 Ctrl+H to hide");
+                _$insertNode(_el$71, _el$72);
+                _$insertNode(_el$71, _el$76);
+                _$insertNode(_el$71, _el$80);
+                _$insertNode(_el$71, _el$84);
+                _$setProp(_el$71, "paddingX", 1);
+                _$setProp(_el$71, "paddingY", 1);
+                _$setProp(_el$71, "border", true);
+                _$setProp(_el$71, "flexDirection", "column");
+                _$insertNode(_el$72, _el$73);
+                _$insertNode(_el$72, _el$75);
+                _$setProp(_el$72, "flexDirection", "row");
+                _$setProp(_el$72, "justifyContent", "space-between");
+                _$insertNode(_el$73, _$createTextNode(`Input:`));
                 _$setProp(_el$73, "wrap", "never");
-                _$insert(_el$73, () => formatUSD(p().inputPerMillion), _el$74);
-                _$insertNode(_el$75, _el$76);
-                _$insertNode(_el$75, _el$78);
-                _$setProp(_el$75, "flexDirection", "row");
-                _$setProp(_el$75, "justifyContent", "space-between");
-                _$insertNode(_el$76, _$createTextNode(`Output:`));
-                _$setProp(_el$76, "wrap", "never");
-                _$insertNode(_el$78, _el$79);
-                _$setProp(_el$78, "bold", true);
-                _$setProp(_el$78, "wrap", "never");
-                _$insert(_el$78, () => formatUSD(p().outputPerMillion), _el$79);
+                _$setProp(_el$75, "bold", true);
+                _$setProp(_el$75, "wrap", "never");
+                _$insert(_el$75, () => priceText(p().inputPerMillion));
+                _$insertNode(_el$76, _el$77);
+                _$insertNode(_el$76, _el$79);
+                _$setProp(_el$76, "flexDirection", "row");
+                _$setProp(_el$76, "justifyContent", "space-between");
+                _$insertNode(_el$77, _$createTextNode(`Output:`));
+                _$setProp(_el$77, "wrap", "never");
+                _$setProp(_el$79, "bold", true);
+                _$setProp(_el$79, "wrap", "never");
+                _$insert(_el$79, () => priceText(p().outputPerMillion));
                 _$insertNode(_el$80, _el$81);
                 _$insertNode(_el$80, _el$83);
                 _$setProp(_el$80, "flexDirection", "row");
                 _$setProp(_el$80, "justifyContent", "space-between");
                 _$insertNode(_el$81, _$createTextNode(`Cache Read:`));
                 _$setProp(_el$81, "wrap", "never");
-                _$insertNode(_el$83, _el$84);
                 _$setProp(_el$83, "bold", true);
                 _$setProp(_el$83, "wrap", "never");
-                _$insert(_el$83, () => formatUSD(p().cacheReadPerMillion), _el$84);
-                _$insertNode(_el$85, _el$86);
-                _$insertNode(_el$85, _el$88);
-                _$setProp(_el$85, "flexDirection", "row");
-                _$setProp(_el$85, "justifyContent", "space-between");
-                _$insertNode(_el$86, _$createTextNode(`Cache Write:`));
-                _$setProp(_el$86, "wrap", "never");
+                _$insert(_el$83, () => priceText(p().cacheReadPerMillion));
+                _$insertNode(_el$84, _el$85);
+                _$insertNode(_el$84, _el$87);
+                _$setProp(_el$84, "flexDirection", "row");
+                _$setProp(_el$84, "justifyContent", "space-between");
+                _$insertNode(_el$85, _$createTextNode(`Cache Write:`));
+                _$setProp(_el$85, "wrap", "never");
+                _$setProp(_el$87, "bold", true);
+                _$setProp(_el$87, "wrap", "never");
+                _$insert(_el$87, () => priceText(p().cacheWritePerMillion));
                 _$insertNode(_el$88, _el$89);
-                _$setProp(_el$88, "bold", true);
-                _$setProp(_el$88, "wrap", "never");
-                _$insert(_el$88, () => formatUSD(p().cacheWritePerMillion), _el$89);
-                _$insertNode(_el$90, _el$91);
-                _$insertNode(_el$90, _el$95);
-                _$insertNode(_el$90, _el$99);
-                _$setProp(_el$90, "flexDirection", "column");
-                _$insertNode(_el$91, _el$92);
-                _$insertNode(_el$91, _el$94);
-                _$setProp(_el$91, "wrap", "never");
-                _$insert(_el$91, () => p().contextLimit?.toLocaleString() ?? "N/A", _el$94);
-                _$insertNode(_el$95, _el$96);
-                _$insertNode(_el$95, _el$98);
-                _$setProp(_el$95, "wrap", "never");
-                _$insert(_el$95, () => p().outputLimit?.toLocaleString() ?? "N/A", _el$98);
-                _$insertNode(_el$99, _el$100);
-                _$setProp(_el$99, "wrap", "never");
-                _$insert(_el$99, () => p().source || "models.dev", null);
+                _$insertNode(_el$88, _el$93);
+                _$insertNode(_el$88, _el$97);
+                _$setProp(_el$88, "flexDirection", "column");
+                _$insertNode(_el$89, _el$90);
+                _$insertNode(_el$89, _el$92);
+                _$setProp(_el$89, "wrap", "never");
+                _$insert(_el$89, () => p().contextLimit?.toLocaleString() ?? "N/A", _el$92);
+                _$insertNode(_el$93, _el$94);
+                _$insertNode(_el$93, _el$96);
+                _$setProp(_el$93, "wrap", "never");
+                _$insert(_el$93, () => p().outputLimit?.toLocaleString() ?? "N/A", _el$96);
+                _$insertNode(_el$97, _el$98);
+                _$setProp(_el$97, "wrap", "never");
+                _$insert(_el$97, () => p().source || "N/A", null);
                 _$effect((_p$) => {
-                  var _v$12 = theme().text?.selected || "cyan", _v$13 = fav() ? "yellow" : "gray", _v$14 = theme().text?.muted || "gray", _v$15 = theme().text?.muted || "gray", _v$16 = theme().text?.base || "white", _v$17 = theme().text?.muted || "gray", _v$18 = theme().text?.base || "white", _v$19 = theme().text?.muted || "gray", _v$20 = theme().text?.base || "white", _v$21 = theme().text?.muted || "gray", _v$22 = theme().text?.base || "white", _v$23 = theme().text?.muted || "gray", _v$24 = theme().text?.muted || "gray", _v$25 = theme().text?.muted || "gray";
-                  _v$12 !== _p$.e && (_p$.e = _$setProp(_el$64, "fg", _v$12, _p$.e));
-                  _v$13 !== _p$.t && (_p$.t = _$setProp(_el$66, "fg", _v$13, _p$.t));
-                  _v$14 !== _p$.a && (_p$.a = _$setProp(_el$67, "fg", _v$14, _p$.a));
-                  _v$15 !== _p$.o && (_p$.o = _$setProp(_el$71, "fg", _v$15, _p$.o));
+                  var _v$12 = theme().text?.selected || "cyan", _v$13 = fav() ? "yellow" : "gray", _v$14 = theme().text?.muted || "gray", _v$15 = isHiddenModel(m(), hiddenKeys()) ? "yellow" : theme().text?.muted || "gray", _v$16 = theme().text?.muted || "gray", _v$17 = theme().text?.base || "white", _v$18 = theme().text?.muted || "gray", _v$19 = theme().text?.base || "white", _v$20 = theme().text?.muted || "gray", _v$21 = theme().text?.base || "white", _v$22 = theme().text?.muted || "gray", _v$23 = theme().text?.base || "white", _v$24 = theme().text?.muted || "gray", _v$25 = theme().text?.muted || "gray", _v$26 = theme().text?.muted || "gray";
+                  _v$12 !== _p$.e && (_p$.e = _$setProp(_el$65, "fg", _v$12, _p$.e));
+                  _v$13 !== _p$.t && (_p$.t = _$setProp(_el$67, "fg", _v$13, _p$.t));
+                  _v$14 !== _p$.a && (_p$.a = _$setProp(_el$68, "fg", _v$14, _p$.a));
+                  _v$15 !== _p$.o && (_p$.o = _$setProp(_el$70, "fg", _v$15, _p$.o));
                   _v$16 !== _p$.i && (_p$.i = _$setProp(_el$73, "fg", _v$16, _p$.i));
-                  _v$17 !== _p$.n && (_p$.n = _$setProp(_el$76, "fg", _v$17, _p$.n));
-                  _v$18 !== _p$.s && (_p$.s = _$setProp(_el$78, "fg", _v$18, _p$.s));
-                  _v$19 !== _p$.h && (_p$.h = _$setProp(_el$81, "fg", _v$19, _p$.h));
-                  _v$20 !== _p$.r && (_p$.r = _$setProp(_el$83, "fg", _v$20, _p$.r));
-                  _v$21 !== _p$.d && (_p$.d = _$setProp(_el$86, "fg", _v$21, _p$.d));
-                  _v$22 !== _p$.l && (_p$.l = _$setProp(_el$88, "fg", _v$22, _p$.l));
-                  _v$23 !== _p$.u && (_p$.u = _$setProp(_el$91, "fg", _v$23, _p$.u));
-                  _v$24 !== _p$.c && (_p$.c = _$setProp(_el$95, "fg", _v$24, _p$.c));
-                  _v$25 !== _p$.w && (_p$.w = _$setProp(_el$99, "fg", _v$25, _p$.w));
+                  _v$17 !== _p$.n && (_p$.n = _$setProp(_el$75, "fg", _v$17, _p$.n));
+                  _v$18 !== _p$.s && (_p$.s = _$setProp(_el$77, "fg", _v$18, _p$.s));
+                  _v$19 !== _p$.h && (_p$.h = _$setProp(_el$79, "fg", _v$19, _p$.h));
+                  _v$20 !== _p$.r && (_p$.r = _$setProp(_el$81, "fg", _v$20, _p$.r));
+                  _v$21 !== _p$.d && (_p$.d = _$setProp(_el$83, "fg", _v$21, _p$.d));
+                  _v$22 !== _p$.l && (_p$.l = _$setProp(_el$85, "fg", _v$22, _p$.l));
+                  _v$23 !== _p$.u && (_p$.u = _$setProp(_el$87, "fg", _v$23, _p$.u));
+                  _v$24 !== _p$.c && (_p$.c = _$setProp(_el$89, "fg", _v$24, _p$.c));
+                  _v$25 !== _p$.w && (_p$.w = _$setProp(_el$93, "fg", _v$25, _p$.w));
+                  _v$26 !== _p$.m && (_p$.m = _$setProp(_el$97, "fg", _v$26, _p$.m));
                   return _p$;
                 }, {
                   e: undefined,
@@ -1080,9 +1324,10 @@ var tui_default = Plugin.define({
                   l: undefined,
                   u: undefined,
                   c: undefined,
-                  w: undefined
+                  w: undefined,
+                  m: undefined
                 });
-                return _el$61;
+                return _el$62;
               })();
             }
           }));
@@ -1165,7 +1410,7 @@ var tui_default = Plugin.define({
           _$setProp(_el$41, "bold", true);
           _$setProp(_el$41, "wrap", "never");
           _$insert(_el$41, () => sortMode() === "name" ? "[Sort: Name]" : "[Sort: Price \u2191]");
-          _$insertNode(_el$42, _$createTextNode(`Ctrl+F Favorite | Ctrl+R Refresh | Ctrl+S Sort`));
+          _$insertNode(_el$42, _$createTextNode(`Ctrl+F Favorite | Ctrl+H Hide | Ctrl+R Refresh | Ctrl+S Sort | [X] Hidden in /models`));
           _$setProp(_el$42, "wrap", "never");
           _$effect((_p$) => {
             var _v$ = theme().text?.base || "white", _v$2 = theme().text?.muted || "gray", _v$3 = theme().text?.muted || "gray", _v$4 = theme().text?.selected || "cyan", _v$5 = theme().text?.muted || "gray", _v$6 = theme().text?.muted || "gray", _v$7 = theme().text?.selected || "cyan", _v$8 = theme().text?.muted || "gray";

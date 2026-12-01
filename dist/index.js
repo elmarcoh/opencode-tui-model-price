@@ -2,6 +2,73 @@
 // src/index.ts
 import { Plugin } from "@opencode/plugin";
 
+// src/model-selection.ts
+function hiddenKeyOf(ref) {
+  return `${ref.providerID ?? ""}/${ref.modelID ?? ""}`.toLowerCase();
+}
+function isHiddenModel(model, hiddenKeys) {
+  return hiddenKeys.has(hiddenKeyOf({ providerID: model.providerID, modelID: model.id || model.modelID }));
+}
+function mergeHiddenModels(models, hiddenRefs) {
+  const known = new Set(models.map((m) => hiddenKeyOf({ providerID: m.providerID, modelID: m.id || m.modelID })));
+  const merged = [...models];
+  for (const ref of hiddenRefs) {
+    const key = hiddenKeyOf(ref);
+    if (known.has(key))
+      continue;
+    known.add(key);
+    merged.push({
+      providerID: ref.providerID,
+      id: ref.modelID,
+      modelID: ref.modelID,
+      name: ref.name
+    });
+  }
+  return merged;
+}
+function resolveActiveSessionID(route) {
+  if (!route || route.type !== "session")
+    return;
+  const sessionID = route.sessionID;
+  if (typeof sessionID !== "string")
+    return;
+  const trimmed = sessionID.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+function toModelTarget(model) {
+  const providerID = typeof model?.providerID === "string" ? model.providerID.trim() : "";
+  const catalogModelID = typeof model?.id === "string" ? model.id.trim() : "";
+  const providerModelID = typeof model?.modelID === "string" ? model.modelID.trim() : "";
+  const modelID = catalogModelID || providerModelID;
+  if (!providerID)
+    throw new Error("The selected model has no provider ID.");
+  if (!modelID)
+    throw new Error("The selected model has no model ID.");
+  return { providerID, modelID };
+}
+function isSameModel(selection, target) {
+  if (!selection)
+    return false;
+  return selection.providerID === target.providerID && selection.modelID === target.modelID;
+}
+function matchesModelRef(ref, target) {
+  if (!ref)
+    return false;
+  return ref.providerID === target.providerID && ref.id === target.modelID;
+}
+function describeModelRef(ref) {
+  if (!ref || !ref.providerID || !ref.id)
+    return "unknown";
+  return `${ref.providerID}/${ref.id}`;
+}
+function errorMessage(error) {
+  if (error instanceof Error && error.message)
+    return error.message;
+  if (typeof error === "string" && error.length > 0)
+    return error;
+  return "Unknown error";
+}
+
 // src/rpc.ts
 function stdSchema(validator) {
   return {
@@ -15,11 +82,84 @@ function stdSchema(validator) {
     }
   };
 }
+var hiddenStateSchema = stdSchema((value) => {
+  if (!value || typeof value !== "object")
+    return "Expected an object with hidden models";
+  const hidden = value.hidden;
+  if (!Array.isArray(hidden))
+    return "Expected hidden to be an array";
+  for (const ref of hidden) {
+    if (!ref || typeof ref !== "object")
+      return "Invalid hidden model reference";
+    if (typeof ref.providerID !== "string" || typeof ref.modelID !== "string") {
+      return "Invalid hidden model reference";
+    }
+  }
+  return null;
+});
+var catalogStateSchema = stdSchema((value) => {
+  if (!value || typeof value !== "object")
+    return "Expected an object with catalog models";
+  const models = value.models;
+  if (!Array.isArray(models))
+    return "Expected models to be an array";
+  for (const ref of models) {
+    if (!ref || typeof ref !== "object")
+      return "Invalid catalog model reference";
+    if (typeof ref.providerID !== "string" || typeof ref.modelID !== "string") {
+      return "Invalid catalog model reference";
+    }
+  }
+  return null;
+});
+var hideRefSchema = {
+  type: "object",
+  properties: {
+    providerID: { type: "string" },
+    modelID: { type: "string" },
+    name: { type: "string" }
+  },
+  required: ["providerID", "modelID", "name"],
+  additionalProperties: false
+};
+var hideStateJsonSchema = {
+  type: "object",
+  properties: {
+    models: { type: "array", items: hideRefSchema },
+    hidden: { type: "array", items: hideRefSchema }
+  },
+  required: ["models", "hidden"],
+  additionalProperties: false
+};
+var HideModelBridge = {
+  id: "hide-model",
+  events: {
+    changed: { schema: hideStateJsonSchema }
+  },
+  methods: {
+    list: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: hideStateJsonSchema
+    },
+    set: {
+      input: {
+        type: "object",
+        properties: { hidden: { type: "array", items: hideRefSchema } },
+        required: ["hidden"],
+        additionalProperties: false
+      },
+      output: hideStateJsonSchema
+    }
+  }
+};
 var ModelPricingRpc = {
   id: "model-pricing",
   events: {
     updated: {
       schema: stdSchema()
+    },
+    hiddenChanged: {
+      schema: hiddenStateSchema
     }
   },
   methods: {
@@ -30,9 +170,58 @@ var ModelPricingRpc = {
     forceRefresh: {
       input: stdSchema(),
       output: stdSchema()
+    },
+    listHidden: {
+      input: stdSchema(),
+      output: hiddenStateSchema
+    },
+    listCatalog: {
+      input: stdSchema(),
+      output: catalogStateSchema
+    },
+    setHidden: {
+      input: hiddenStateSchema,
+      output: hiddenStateSchema
     }
   }
 };
+function parseHiddenRefs(value) {
+  const source = Array.isArray(value) ? value : value && typeof value === "object" && Array.isArray(value.hidden) ? value.hidden : [];
+  const refs = [];
+  for (const candidate of source) {
+    if (!candidate || typeof candidate !== "object")
+      continue;
+    const ref = candidate;
+    if (typeof ref.providerID !== "string" || typeof ref.modelID !== "string")
+      continue;
+    refs.push({
+      providerID: ref.providerID,
+      modelID: ref.modelID,
+      name: typeof ref.name === "string" ? ref.name : ref.modelID
+    });
+  }
+  return refs;
+}
+function parseCatalogModels(value) {
+  const source = Array.isArray(value) ? value : value && typeof value === "object" && Array.isArray(value.models) ? value.models : [];
+  const refs = [];
+  for (const candidate of source) {
+    if (!candidate || typeof candidate !== "object")
+      continue;
+    const ref = candidate;
+    if (typeof ref.providerID !== "string" || typeof ref.modelID !== "string")
+      continue;
+    refs.push({
+      providerID: ref.providerID,
+      modelID: ref.modelID,
+      name: typeof ref.name === "string" ? ref.name : ref.modelID,
+      enabled: ref.enabled !== false,
+      hidden: ref.hidden === true,
+      type: typeof ref.type === "string" ? ref.type : undefined
+    });
+  }
+  return refs;
+}
 
 // src/pricing.ts
 var MODELS_DEV_URL = "https://models.dev/api.json";
@@ -170,6 +359,8 @@ var src_default = Plugin.define({
   id: "model-pricing",
   async setup(ctx) {
     let memoryMatrix = {};
+    let hidden = parseHiddenRefs(await ctx.storage.get("hidden-models"));
+    let catalog = [];
     const getTodayString = () => new Date().toISOString().slice(0, 10);
     async function syncPrices(force = false) {
       const today = getTodayString();
@@ -215,10 +406,30 @@ var src_default = Plugin.define({
           count: Object.keys(matrix).length,
           timestamp: new Date().toISOString()
         };
+      },
+      listHidden: async () => ({ hidden }),
+      listCatalog: async () => ({ models: catalog }),
+      setHidden: async (input) => {
+        hidden = parseHiddenRefs(input);
+        await ctx.storage.set("hidden-models", { hidden });
+        await ctx.model.reload();
+        await rpcRegistration.events.emit("hiddenChanged", { hidden });
+        return { hidden };
       }
     });
     await ctx.model.transform((editor) => {
+      const hiddenKeys = new Set(hidden.map(hiddenKeyOf));
+      const rows = [];
       editor.list().forEach((model) => {
+        const modelKey = hiddenKeyOf({ providerID: model.providerID, modelID: model.id });
+        rows.push({
+          providerID: model.providerID,
+          modelID: model.id,
+          name: model.name || model.id,
+          enabled: model.enabled !== false,
+          hidden: hiddenKeys.has(modelKey),
+          type: typeof model.type === "string" ? model.type : undefined
+        });
         const key = model.id.toLowerCase();
         const shortKey = (model.modelID || model.id.split("/")[1] || model.id).toLowerCase();
         const price = memoryMatrix[key] || memoryMatrix[shortKey] || memoryMatrix[model.id];
@@ -234,7 +445,13 @@ var src_default = Plugin.define({
             }
           ];
         }
+        if (hiddenKeys.has(modelKey)) {
+          editor.update(model.providerID, model.id, (target) => {
+            target.enabled = false;
+          });
+        }
       });
+      catalog = rows;
     });
     console.log("[model-pricing] Model pricing plugin initialized.");
   }

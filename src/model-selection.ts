@@ -30,6 +30,57 @@ export interface ModelRefLike {
   readonly id?: string;
 }
 
+/** Stored reference for a model hidden from the built-in /models selector. */
+export interface HiddenRefLike {
+  readonly providerID: string;
+  readonly modelID: string;
+  readonly name?: string;
+}
+
+/** Storage/RPC refs use the catalog id; keys stay lowercase and provider-scoped. */
+export function hiddenKeyOf(ref: {
+  readonly providerID?: string;
+  readonly modelID?: string;
+}): string {
+  return `${ref.providerID ?? ""}/${ref.modelID ?? ""}`.toLowerCase();
+}
+
+/** Whether a catalog model is in the hidden-key set. */
+export function isHiddenModel(
+  model: { readonly providerID?: string; readonly id?: string; readonly modelID?: string },
+  hiddenKeys: ReadonlySet<string>,
+): boolean {
+  return hiddenKeys.has(
+    hiddenKeyOf({ providerID: model.providerID, modelID: model.id || model.modelID }),
+  );
+}
+
+/**
+ * Adds hidden models that are missing from the live catalog (disabled candidates
+ * are absent from /api/model) so the dialog can always list and restore them.
+ */
+export function mergeHiddenModels<T extends {
+  providerID?: string;
+  id?: string;
+  modelID?: string;
+  name?: string;
+}>(models: readonly T[], hiddenRefs: readonly HiddenRefLike[]): T[] {
+  const known = new Set(models.map((m) => hiddenKeyOf({ providerID: m.providerID, modelID: m.id || m.modelID })));
+  const merged: T[] = [...models];
+  for (const ref of hiddenRefs) {
+    const key = hiddenKeyOf(ref);
+    if (known.has(key)) continue;
+    known.add(key);
+    merged.push({
+      providerID: ref.providerID,
+      id: ref.modelID,
+      modelID: ref.modelID,
+      name: ref.name,
+    } as T);
+  }
+  return merged;
+}
+
 /**
  * Returns the session displayed by the prompt, or `undefined` when the prompt
  * is not attached to a session (home route).

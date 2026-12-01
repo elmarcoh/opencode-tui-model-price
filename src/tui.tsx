@@ -12,13 +12,21 @@ import {
   errorMessage,
   isSameModel,
   matchesModelRef,
+  hiddenKeyOf,
+  isHiddenModel,
+  mergeHiddenModels,
   resolveActiveSessionID,
   toModelTarget,
   type ModelRefLike,
   type ModelTarget,
 } from "./model-selection.js";
 import {
+  HideModelBridge,
   ModelPricingRpc,
+  parseCatalogModels,
+  parseHiddenRefs,
+  type CatalogModelRef,
+  type HiddenModelRef,
   type ModelPriceDetail,
   type PricingMatrix,
 } from "./rpc.js";
@@ -49,6 +57,7 @@ export default Plugin.define({
   id: "model-pricing-tui",
   setup(context) {
     const pricingRpc = context.client.rpc(ModelPricingRpc);
+    const hideRpc = context.client.rpc(HideModelBridge);
 
     // Durable storage for favorite models
     const [favoritesStore, updateFavorites] = context.storage.store(
@@ -140,7 +149,6 @@ export default Plugin.define({
     async function openPricingModelDialog() {
       // Load initial local models synchronously for instant 0ms dialog display
       const localModels = context.data.location.model.list() ?? [];
-      const location = context.location ?? context.data.location.default();
       // Capture the session that owns the prompt at open time. Never fall back
       // to the first item of `session.list()` (that is the most recently
       // updated session, not the one being displayed).
@@ -166,7 +174,22 @@ export default Plugin.define({
       context.ui.dialog.show(() => {
         context.ui.dialog.set({ size: "xlarge", centered: true });
 
-        const [modelsList, setModelsList] = createSignal<any[]>(localModels);
+        const [catalogModels, setCatalogModels] = createSignal<any[]>(localModels);
+        const [hiddenRefs, setHiddenRefs] = createSignal<HiddenModelRef[]>([]);
+        // null = hide plugin unavailable; [] = available with nothing hidden.
+        const [hideHiddenRefs, setHideHiddenRefs] = createSignal<HiddenModelRef[] | null>(null);
+        // Hidden models are disabled on the server and absent from /api/model:
+        // merge their persisted refs so the dialog always lists every model.
+        const modelsList = createMemo(() => mergeHiddenModels(catalogModels(), hiddenRefs()));
+        const hiddenKeys = createMemo(() => {
+          const keys = new Set(hiddenRefs().map(hiddenKeyOf));
+          for (const model of catalogModels()) {
+            if (model.hidden) {
+              keys.add(hiddenKeyOf({ providerID: model.providerID, modelID: model.id || model.modelID }));
+            }
+          }
+          return keys;
+        });
         const [selectedIndex, setSelectedIndex] = createSignal(0);
         const [searchQuery, setSearchQuery] = createSignal("");
         const [prices, setPrices] = createSignal<PricingMatrix>({});
@@ -186,21 +209,49 @@ export default Plugin.define({
 
           // Fetch prices in background without delaying dialog presentation
           pricingRpc
-            .getPrices()
+            .getPrices({})
             .then((p) => {
               if (p) setPrices(p as PricingMatrix);
             })
             .catch(() => {});
 
-          // Always ensure the freshest model list is loaded
-          context.client.model
-            .list({ location })
-            .then((res) => {
-              if (res?.data && res.data.length > 0) {
-                setModelsList(res.data);
-              }
+          // The server catalog includes disabled candidates that /api/model omits.
+          pricingRpc
+            .listCatalog()
+            .then((state) => {
+              const rows = parseCatalogModels(state);
+              if (rows.length === 0) return;
+              setCatalogModels(
+                rows.map((ref: CatalogModelRef) => ({
+                  providerID: ref.providerID,
+                  id: ref.modelID,
+                  modelID: ref.modelID,
+                  name: ref.name,
+                  enabled: ref.enabled,
+                  hidden: ref.hidden,
+                })),
+              );
             })
             .catch(() => {});
+
+          // The hide plugin owns hidden state when installed; its storage is
+          // scoped per plugin, so reading our own key alone misses its models.
+          Promise.allSettled([hideRpc.list({}), pricingRpc.listHidden({})]).then(
+            ([hideResult, ownResult]) => {
+              const hideRefs =
+                hideResult.status === "fulfilled" ? parseHiddenRefs(hideResult.value) : null;
+              const ownRefs =
+                ownResult.status === "fulfilled" ? parseHiddenRefs(ownResult.value) : [];
+              setHideHiddenRefs(hideRefs);
+              if (hideRefs === null) {
+                setHiddenRefs(ownRefs);
+                return;
+              }
+              const merged = new Map<string, HiddenModelRef>();
+              for (const ref of [...hideRefs, ...ownRefs]) merged.set(hiddenKeyOf(ref), ref);
+              setHiddenRefs([...merged.values()]);
+            },
+          );
         });
 
         const theme = () => {
@@ -373,6 +424,11 @@ export default Plugin.define({
           return lookupModelPrice(m, prices());
         });
 
+        // No `source` means no published/native price: show N/A instead of $0.00
+        // so unknown cost is not confused with a genuinely free model.
+        const priceText = (value: number): string =>
+          currentPrice().source ? `${formatUSD(value)} / 1M` : "N/A";
+
         const selectedVisualIdx = createMemo(() => {
           const list = visualData().entries;
           const sIdx = selectedIndex();
@@ -465,6 +521,14 @@ export default Plugin.define({
           const m = currentModel();
           if (!m) return;
 
+          if (isHiddenModel(m, hiddenKeys())) {
+            handleSelectionError(
+              "Hidden model: press Ctrl+H to show it in /models before selecting.",
+              "Model hidden",
+            );
+            return;
+          }
+
           setSelectionError(null);
 
           let target: ModelTarget;
@@ -520,6 +584,53 @@ export default Plugin.define({
           });
         };
 
+        /** Ctrl+H: toggles the highlighted model in /models and persists it right away. */
+        const toggleHidden = async () => {
+          const m = currentModel();
+          if (!m) return;
+          const ref: HiddenModelRef = {
+            providerID: m.providerID || "",
+            modelID: m.id || m.modelID || "",
+            name: m.name || m.id || m.modelID || "",
+          };
+          if (!ref.providerID || !ref.modelID) {
+            context.ui.toast.show({
+              title: "Hide model",
+              message: "The selected model has no provider or model ID.",
+              variant: "error",
+            });
+            return;
+          }
+
+          const key = hiddenKeyOf(ref);
+          const wasHidden = hiddenKeys().has(key);
+          const previous = hiddenRefs();
+          const previousHide = hideHiddenRefs();
+          const base = previousHide ?? previous;
+          const next = wasHidden
+            ? base.filter((item) => hiddenKeyOf(item) !== key)
+            : [...base, ref];
+          setHiddenRefs(next);
+          if (previousHide !== null) setHideHiddenRefs(next);
+          try {
+            if (previousHide !== null) await hideRpc.set({ hidden: next });
+            else await pricingRpc.setHidden({ hidden: next });
+            context.ui.toast.show({
+              title: "Hidden models",
+              message: `${wasHidden ? "Showing" : "Hiding"} ${ref.name} in /models`,
+              variant: "success",
+            });
+          } catch (error) {
+            setHiddenRefs(previous);
+            if (previousHide !== null) setHideHiddenRefs(previousHide);
+            context.ui.toast.show({
+              title: "Hide model",
+              message: `Failed to save hidden models: ${errorMessage(error)}`,
+              variant: "error",
+            });
+          }
+        };
+
         const toggleSortMode = () => {
           const model = currentModel();
           const next: ModelSortMode = sortMode() === "name" ? "input" : "name";
@@ -537,8 +648,8 @@ export default Plugin.define({
           if (isRefreshing()) return;
           setIsRefreshing(true);
           try {
-            const res = await pricingRpc.forceRefresh();
-            const fresh = (await pricingRpc.getPrices()) as PricingMatrix;
+            const res = await pricingRpc.forceRefresh({});
+            const fresh = (await pricingRpc.getPrices({})) as PricingMatrix;
             setPrices(fresh);
             context.ui.toast.show({
               title: "Prices Synchronized",
@@ -625,6 +736,12 @@ export default Plugin.define({
               title: "Toggle Sort (Name / Input Price)",
               group: "Action",
               run: toggleSortMode,
+            },
+            {
+              bind: "ctrl+h",
+              title: "Toggle Hidden in /models",
+              group: "Action",
+              run: toggleHidden,
             },
             {
               bind: "ctrl+r",
@@ -824,6 +941,9 @@ export default Plugin.define({
                             >
                               {isSelected() ? "▶ " : "  "}
                             </text>
+                            <text fg="yellow" wrap="never">
+                              {isHiddenModel(entry.model, hiddenKeys()) ? "[X] " : "    "}
+                            </text>
                             <Show when={entry.isFav}>
                               <text fg="yellow" bold wrap="never">
                                 ★{" "}
@@ -899,6 +1019,18 @@ export default Plugin.define({
                           <text fg={theme().text?.muted || "gray"} wrap="never">
                             {m().providerID} • {m().id}
                           </text>
+                          <text
+                            fg={
+                              isHiddenModel(m(), hiddenKeys())
+                                ? "yellow"
+                                : theme().text?.muted || "gray"
+                            }
+                            wrap="never"
+                          >
+                            {isHiddenModel(m(), hiddenKeys())
+                              ? "Hidden from /models · Ctrl+H to show"
+                              : "Visible in /models · Ctrl+H to hide"}
+                          </text>
                         </box>
 
                         {/* Formatted Pricing Table */}
@@ -923,7 +1055,7 @@ export default Plugin.define({
                               fg={theme().text?.base || "white"}
                               wrap="never"
                             >
-                              {formatUSD(p().inputPerMillion)} / 1M
+                              {priceText(p().inputPerMillion)}
                             </text>
                           </box>
 
@@ -942,7 +1074,7 @@ export default Plugin.define({
                               fg={theme().text?.base || "white"}
                               wrap="never"
                             >
-                              {formatUSD(p().outputPerMillion)} / 1M
+                              {priceText(p().outputPerMillion)}
                             </text>
                           </box>
 
@@ -961,7 +1093,7 @@ export default Plugin.define({
                               fg={theme().text?.base || "white"}
                               wrap="never"
                             >
-                              {formatUSD(p().cacheReadPerMillion)} / 1M
+                              {priceText(p().cacheReadPerMillion)}
                             </text>
                           </box>
 
@@ -980,7 +1112,7 @@ export default Plugin.define({
                               fg={theme().text?.base || "white"}
                               wrap="never"
                             >
-                              {formatUSD(p().cacheWritePerMillion)} / 1M
+                              {priceText(p().cacheWritePerMillion)}
                             </text>
                           </box>
                         </box>
@@ -996,7 +1128,7 @@ export default Plugin.define({
                             {p().outputLimit?.toLocaleString() ?? "N/A"} tokens
                           </text>
                           <text fg={theme().text?.muted || "gray"} wrap="never">
-                            Source: {p().source || "models.dev"}
+                            Source: {p().source || "N/A"}
                           </text>
                         </box>
                       </box>
@@ -1073,7 +1205,7 @@ export default Plugin.define({
 
               {/* Line 2: keyboard shortcuts */}
               <text fg={theme().text?.muted || "gray"} wrap="never">
-                Ctrl+F Favorite | Ctrl+R Refresh | Ctrl+S Sort
+                Ctrl+F Favorite | Ctrl+H Hide | Ctrl+R Refresh | Ctrl+S Sort | [X] Hidden in /models
               </text>
             </box>
           </box>

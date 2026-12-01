@@ -10,7 +10,7 @@ Sources live in `src/`; `bun run bundle` compiles them into the committed
 | ------ | ------ | -------------- | ---- |
 | `.` | `src/index.ts` | `dist/index.js` | Server plugin: daily sync, `ctx.storage` cache, RPC, injects `model.cost` |
 | `./tui` | `src/tui.tsx` | `dist/tui.js` | OpenTUI/Solid `/models-price` dialog (CLI TUI) |
-| `./rpc` | `src/rpc.ts` | `dist/rpc.js` | Shared RPC contract and `PricingMatrix` types |
+| `./rpc` | `src/rpc.ts` | `dist/rpc.js` | Shared RPC contract, `PricingMatrix`, hidden-model and catalog types |
 
 The TUI must ship as JS: OpenCode loads packages from `~/.cache/opencode/npm`
 without transforming `.tsx`, so raw sources resolve `@opentui/solid`/`solid-js`
@@ -18,9 +18,10 @@ from the plugin's own `node_modules`, creating a second Solid instance and a
 render loop (dialog opens but stops responding).
 
 Pure support modules: `src/pricing.ts` (fetch/normalize/format, price lookup and
-model sorting) and `src/model-selection.ts` (session/model helpers). Adding an
-entrypoint requires updating `package.json` `exports` and `scripts/bundle.ts` —
-OpenCode discovers the plugin through them.
+model sorting) and `src/model-selection.ts` (session/model helpers, hidden-key
+normalization and catalog merge). Adding an entrypoint requires updating
+`package.json` `exports` and `scripts/bundle.ts` — OpenCode discovers the plugin
+through them.
 
 ## Commands
 
@@ -119,9 +120,24 @@ Rules:
 - Pricing is cached in `ctx.storage` under `pricing_matrix`, `last_sync` and
   `last_sync_timestamp`; `forceRefresh` re-fetches `https://models.dev/api.json`
   and emits `updated`. Matrix lookups go full id → short id → raw id, all lowercase
-  first.
+  first. `lookupModelPrice` leaves `source` undefined when no price is known; the
+  dialog renders `N/A` then, reserving `$0.00` for genuinely free models.
 - `ctx.model.transform` only fills `model.cost` when it is empty; never overwrite
   native prices or rename models.
+- `/models-price` owns the hide-model feature too: `Ctrl+H` toggles the highlighted
+  model. `ctx.storage` is scoped per plugin, so when the standalone hide plugin is
+  installed the TUI reads/writes its hidden list via `HideModelBridge` (`hide-model/list`
+  and `hide-model/set`) and falls back to `listHidden` / `setHidden` otherwise.
+  The server transformer **disables** hidden models
+  (`editor.update(..., target.enabled = false)`), never removes them.
+- The dialog always lists the full catalog: the server captures `editor.list()`
+  inside `ctx.model.transform` and exposes it through RPC `listCatalog`, because
+  `/api/model` omits disabled candidates. TUI uses that catalog, merges hidden
+  refs from the authoritative plugin, and marks hidden rows `[X]`. `Enter` on
+  a hidden model is refused until `Ctrl+H` restores it.
+- Hidden refs use the catalog `id` (`providerID/modelID`, all lowercase for keys);
+  `parseHiddenRefs` normalizes every `unknown` RPC/storage payload before use;
+  `parseCatalogModels` does the same for `listCatalog` responses.
 
 ## CLI + Desktop compatibility
 

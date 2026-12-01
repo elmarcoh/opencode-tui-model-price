@@ -1,5 +1,12 @@
 import { Plugin } from "@opencode/plugin";
-import { ModelPricingRpc, type PricingMatrix } from "./rpc.js";
+import { hiddenKeyOf } from "./model-selection.js";
+import {
+  ModelPricingRpc,
+  parseHiddenRefs,
+  type CatalogModelRef,
+  type HiddenModelRef,
+  type PricingMatrix,
+} from "./rpc.js";
 import {
   fetchExternalPricing,
   buildPricingMatrixFromOpenCode,
@@ -9,6 +16,12 @@ export default Plugin.define({
   id: "model-pricing",
   async setup(ctx) {
     let memoryMatrix: PricingMatrix = {};
+    // Shared with the standalone hide-model plugin: the same persisted list
+    // drives /models, so both plugins stay consistent when installed together.
+    let hidden: HiddenModelRef[] = parseHiddenRefs(await ctx.storage.get("hidden-models"));
+    // `editor.list()` is the only source that includes disabled candidates, so the
+    // dialog can list every model instead of just the enabled ones from /api/model.
+    let catalog: CatalogModelRef[] = [];
 
     const getTodayString = () => new Date().toISOString().slice(0, 10);
 
@@ -72,11 +85,31 @@ export default Plugin.define({
           timestamp: new Date().toISOString(),
         };
       },
+      listHidden: async () => ({ hidden }),
+      listCatalog: async () => ({ models: catalog }),
+      setHidden: async (input) => {
+        hidden = parseHiddenRefs(input);
+        await ctx.storage.set("hidden-models", { hidden });
+        await ctx.model.reload();
+        await rpcRegistration.events.emit("hiddenChanged", { hidden });
+        return { hidden };
+      },
     });
 
     // 3. Inject native costs without modifying original model display names
     await ctx.model.transform((editor) => {
+      const hiddenKeys = new Set(hidden.map(hiddenKeyOf));
+      const rows: CatalogModelRef[] = [];
       editor.list().forEach((model) => {
+        const modelKey = hiddenKeyOf({ providerID: model.providerID, modelID: model.id });
+        rows.push({
+          providerID: model.providerID,
+          modelID: model.id,
+          name: model.name || model.id,
+          enabled: model.enabled !== false,
+          hidden: hiddenKeys.has(modelKey),
+          type: typeof model.type === "string" ? model.type : undefined,
+        });
         const key = model.id.toLowerCase();
         const shortKey = (model.modelID || model.id.split("/")[1] || model.id).toLowerCase();
         const price = memoryMatrix[key] || memoryMatrix[shortKey] || memoryMatrix[model.id];
@@ -93,7 +126,16 @@ export default Plugin.define({
             },
           ];
         }
+
+        // Disabling (instead of removing) keeps explicit --model resolution
+        // working while taking the model out of the /models selector.
+        if (hiddenKeys.has(modelKey)) {
+          editor.update(model.providerID, model.id, (target) => {
+            target.enabled = false;
+          });
+        }
       });
+      catalog = rows;
     });
 
     console.log("[model-pricing] Model pricing plugin initialized.");

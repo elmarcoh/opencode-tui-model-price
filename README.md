@@ -1,6 +1,6 @@
 # OpenCode Model Pricing Plugin (`opencode-model-pricing`)
 
-A plugin for **OpenCode v2** that displays detailed token costs for **Input**, **Output**, and **Cache** (read/write) per million tokens during model selection, featuring once-a-day synchronization, favorite model pinning, name/input-price sorting, and an interactive Split-View interface in the OpenCode CLI (TUI).
+A plugin for **OpenCode v2** that displays detailed token costs for **Input**, **Output**, and **Cache** (read/write) per million tokens during model selection, featuring once-a-day synchronization, favorite model pinning, name/input-price sorting, hiding models from `/models`, and an interactive Split-View interface in the OpenCode CLI (TUI). The dialog always lists every model, including the ones hidden from `/models`, so they can be restored from the same window.
 
 > Repository/directory: `opencode-tui-model-price` · npm package: `opencode-model-pricing`.
 
@@ -27,6 +27,7 @@ Then run `/reload` inside OpenCode and open `/models-price`. See [Installation](
 3. **Favorites Support**: Pin preferred models with `Ctrl+F` so they automatically appear at the top of the list in a dedicated `★ FAVORITES` section.
 4. **Bandwidth & Latency Efficiency (Daily Cache)**: Fetch the global pricing matrix once per day on the user's first OpenCode access, storing data locally in persistent storage.
 5. **On-Demand Updates**: Refresh pricing on demand from inside the dialog (`Ctrl+R` or the `[Refresh]` button) whenever new models or rates are announced — there is no slash command for this anymore.
+6. **Unified Model Visibility**: Hide or restore models from `/models` with `Ctrl+H` inside the same dialog. Hidden models stay in the list (marked `[X]`), so the window always shows the complete catalog and can revert any change.
 
 ---
 
@@ -43,9 +44,9 @@ Then run `/reload` inside OpenCode and open `/models-price`. See [Installation](
 - **Tall Split-View**: The modal occupies 70% of the terminal height, and the visible model window is computed from the available rows, so a taller terminal shows more models instead of empty space.
 - **Instant Search / Filtering**: Dedicated search input bar at the top of the modal (`Type to Search`) supporting real-time filtering by model name, ID, or provider.
 - **Visual Provider Grouping**: Clean provider section headers without separation lines (`GitHub Copilot`, `OpenRouter`, `OpenCode`, etc.).
-- **Hybrid Synchronization**: Seamlessly combines native OpenCode cost structures with public matrices from `models.dev` (covering OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek, Qwen, etc.).
+- **Hybrid Synchronization**: Seamlessly combines native OpenCode cost structures with public matrices from `models.dev` (covering OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek, Qwen, etc.). Models with no published or native price show `N/A` instead of `$0.00`; genuinely free models still show `$0.00`.
 - **Keyboard & Mouse Support in Modal**:
-  - **Footer**: the first line shows the interaction hints plus the clickable `[Refresh]` and `[Sort: ...]` actions; the second line lists the keyboard shortcuts.
+  - **Footer**: the first line shows the interaction hints plus the clickable `[Refresh]` and `[Sort: ...]` actions; the second line lists the keyboard shortcuts and the `[X] Hidden in /models` legend.
   - `Type`: Direct typing into the search bar to filter models.
   - `Mouse Wheel`: Scroll up/down through the model list using the mouse wheel.
   - `Mouse Click`: Click to highlight, then double-click to confirm. Click `[ Favorite ]` to toggle favorite status, `[Refresh]` to sync prices and `[Sort: ...]` to change the ordering.
@@ -56,13 +57,14 @@ Then run `/reload` inside OpenCode and open `/models-price`. See [Installation](
   - `Ctrl + F`: Toggle the highlighted model as **Favorite (★)** (pinned to the top group).
   - `Ctrl + S` or the `[Sort: Name]` / `[Sort: Price ↑]` footer button: Toggle the list ordering between **Name** (default) and **lowest input price** (ascending, tie-broken by name).
   - `Ctrl + R`: Force real-time price synchronization directly from within the modal.
+  - `Ctrl + H`: Toggle the highlighted model in `/models` (hidden models are still listed and marked `[X]`; the change is saved immediately).
   - `Esc`: Clear search filter, or close the dialog if the search query is empty.
 
 ---
 
 ## 📦 Installation
 
-The plugin ships as an OpenCode package (`opencode-model-pricing`): there is no build step — the TypeScript entrypoints under `src/` are loaded directly.
+The plugin ships as an OpenCode package (`opencode-model-pricing`): the compiled entrypoints in `dist/` are committed, so consumers need no build step. Sources live in `src/` and are compiled with `bun run bundle` before publishing.
 
 ### 1. npm registry (recommended)
 
@@ -70,7 +72,7 @@ The plugin ships as an OpenCode package (`opencode-model-pricing`): there is no 
 opencode plugin add opencode-model-pricing
 ```
 
-This installs `opencode-model-pricing@1.0.0` into the OpenCode plugin cache and registers it in your **global** configuration (`~/.config/opencode/opencode.jsonc`):
+This installs `opencode-model-pricing` into the OpenCode plugin cache and registers it in your **global** configuration (`~/.config/opencode/opencode.jsonc`):
 
 ```jsonc
 {
@@ -167,6 +169,27 @@ Changing the model inside a session resets the variant to the model default;
 selecting the current model keeps it. Aliased models are switched by their
 catalog ID (`id`), not by the provider-facing `modelID`.
 
+A hidden model cannot be selected until it is shown again: `Enter` reports the
+reason and keeps the dialog open. Press `Ctrl + H` to restore it, then select it.
+
+### Hidden models
+
+`Ctrl + H` toggles a model in `/models` without deleting it from the catalog.
+OpenCode scopes `ctx.storage` per plugin, so a `hidden-models` key written by the
+standalone `opencode-tui-model-hide` plugin is **not** visible to this plugin's
+server. When that plugin is installed, the dialog reads its hidden list through
+the `HideModelBridge` RPC contract (`hide-model/list`) and writes changes through
+`hide-model/set`; the standalone plugin's transformer then disables/restores the
+model. When it is absent, the dialog falls back to this plugin's own
+`listHidden` / `setHidden` RPC and `hidden-models` storage key. The complete
+catalog is exposed by `listCatalog`: the server captures `editor.list()` inside
+`ctx.model.transform`, which includes candidates disabled by config or by the
+hidden list that `/api/model` omits. The dialog uses that catalog instead of
+`/api/model`, merges hidden refs from whichever plugin owns them, marks hidden
+rows `[X]` and keeps them listed so any change can be reverted from the same
+window. Both plugins can coexist: the transformers are idempotent; remove the
+standalone plugin if only the unified dialog is wanted.
+
 ---
 
 ## 📁 Project Structure
@@ -186,6 +209,7 @@ opencode-tui-model-price/
 │   └── tui.js
 ├── tests/
 │   ├── model-selection.test.ts            # Unit tests for session/model helpers
+│   ├── hidden-models.test.ts              # Unit tests for hidden refs and catalog merge
 │   └── pricing-sort.test.ts               # Unit tests for price lookup and list ordering
 └── src/
     ├── images/         # UI preview screenshots and assets
@@ -214,7 +238,7 @@ The helper modules (`src/model-selection.ts` and `src/pricing.ts`) are
 intentionally free of OpenTUI/Solid imports so they can be tested without the
 TUI runtime. `AGENTS.md` documents the layout and behavior invariants the plugin
 must keep (single `/models-price` command, 70% dialog height, footer layout,
-sort default, pricing cache keys).
+sort default, pricing cache keys, complete catalog including hidden models).
 
 ---
 

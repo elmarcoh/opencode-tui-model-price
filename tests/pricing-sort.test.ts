@@ -103,6 +103,25 @@ test("lookupModelPrice is safe for an undefined model", () => {
   assert.equal(lookupModelPrice(undefined).inputPerMillion, 0);
 });
 
+test("lookupModelPrice marks unknown prices with no source", () => {
+  const unknown = lookupModelPrice({ id: "vendor/no-price", modelID: "no-price" });
+  assert.equal(unknown.source, undefined);
+
+  const known = lookupModelPrice(
+    { id: "openai/gpt-6", modelID: "gpt-6" },
+    {
+      "openai/gpt-6": {
+        inputPerMillion: 2,
+        outputPerMillion: 8,
+        cacheReadPerMillion: 0.5,
+        cacheWritePerMillion: 1,
+        source: "models.dev",
+      },
+    },
+  );
+  assert.equal(known.source, "models.dev");
+});
+
 test("sortModels handles both modes without throwing on empty input", () => {
   for (const mode of modes) {
     assert.deepEqual(sortModels([], mode), []);
