@@ -16,6 +16,18 @@ test("fuzzyMatch does not match concatenated words without spaces", () => {
   assert.ok(!fuzzyMatch("openrounemo", "openrouter nemotron"));
 });
 
+test("fuzzyMatch matches hyphenated model names", () => {
+  assert.ok(fuzzyMatch("glm 5", "opencode glm-5.3"));
+  assert.ok(fuzzyMatch("5", "opencode glm-5.3"));
+  assert.ok(fuzzyMatch("glm", "opencode glm-5.3"));
+  assert.ok(fuzzyMatch("glm-5", "opencode glm-5.3"));
+});
+
+test("fuzzyMatch matches substrings in the middle of a token", () => {
+  assert.ok(fuzzyMatch("nem", "openrouter nemotron"));
+  assert.ok(fuzzyMatch("rout", "openrouter nemotron"));
+});
+
 test("fuzzyMatch matches provider name", () => {
   assert.ok(fuzzyMatch("openrouter", "openrouter nemotron"));
   assert.ok(fuzzyMatch("openai", "openai gpt-6"));

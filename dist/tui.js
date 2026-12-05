@@ -16,11 +16,11 @@ import { createEffect, createMemo, createSignal, For, onMount, Show } from "soli
 function fuzzyMatch(query, target) {
   const q = query.toLowerCase();
   const t = target.toLowerCase();
-  const queryWords = q.split(/\s+/).filter(Boolean);
+  const queryWords = q.split(/[\s\-_.]+/).filter(Boolean);
   if (queryWords.length === 0)
     return true;
-  const targetWords = t.split(/\s+/).filter(Boolean);
-  return queryWords.every((queryWord) => targetWords.some((targetWord) => targetWord.startsWith(queryWord)));
+  const targetTokens = t.split(/[\s\-_.]+/).filter(Boolean);
+  return queryWords.every((queryWord) => targetTokens.some((targetToken) => targetToken.includes(queryWord)));
 }
 
 // src/pricing.ts
